@@ -893,10 +893,13 @@ class _HomeScreenState extends State<_HomeScreen> {
       for (final detail in surat.suratJalanDetail) {
         final position = _parseGps(detail.supplierGps);
         if (position == null) {
+          // No valid GPS -> can't route or map it, but it must still show
+          // up in the driver's list (see _reorderStops/_filteredStopsForMap)
+          // instead of silently vanishing, which previously left drivers
+          // with no way to see a pickup was even assigned to them.
           print(
-            '⚠️ Dashboard Map: Skipping supplier "${detail.supplierName}" due to invalid GPS: "${detail.supplierGps}"',
+            '⚠️ Dashboard Map: "${detail.supplierName}" has no valid GPS ("${detail.supplierGps}") — will show in list without position',
           );
-          continue;
         }
         stops.add(_RouteStop(surat: surat, detail: detail, position: position));
       }
@@ -911,11 +914,17 @@ class _HomeScreenState extends State<_HomeScreen> {
   /// Greedy nearest-neighbor ordering from the driver's current position.
   /// Stops that are 'done' or 'cancelled' are excluded from the
   /// optimization/route-line entirely (per requirement) and just appended
-  /// at the end so they remain visible/filterable in the list.
+  /// at the end so they remain visible/filterable in the list. Stops with
+  /// no GPS can't be routed either (nothing to sort by) — also appended at
+  /// the end rather than dropped, see _RouteStop.position.
   void _reorderStops() {
     final routable = _allStops.where((s) {
       final status = s.detail.status.toLowerCase();
-      return status != 'done' && status != 'cancelled';
+      return status != 'done' && status != 'cancelled' && s.position != null;
+    }).toList();
+    final noPosition = _allStops.where((s) {
+      final status = s.detail.status.toLowerCase();
+      return status != 'done' && status != 'cancelled' && s.position == null;
     }).toList();
     final locked = _allStops.where((s) {
       final status = s.detail.status.toLowerCase();
@@ -935,24 +944,24 @@ class _HomeScreenState extends State<_HomeScreen> {
           final distA = Geolocator.distanceBetween(
             current.latitude,
             current.longitude,
-            a.position.latitude,
-            a.position.longitude,
+            a.position!.latitude,
+            a.position!.longitude,
           );
           final distB = Geolocator.distanceBetween(
             current.latitude,
             current.longitude,
-            b.position.latitude,
-            b.position.longitude,
+            b.position!.latitude,
+            b.position!.longitude,
           );
           return distA.compareTo(distB);
         });
         final nearest = remaining.removeAt(0);
         ordered.add(nearest);
-        current = nearest.position;
+        current = nearest.position!;
       }
     }
 
-    setState(() => _optimizedStops = [...ordered, ...locked]);
+    setState(() => _optimizedStops = [...ordered, ...noPosition, ...locked]);
     _loadRoutePolyline(ordered);
   }
 
@@ -972,16 +981,18 @@ class _HomeScreenState extends State<_HomeScreen> {
     final points = <LatLng>[];
     var origin = driver;
     for (final stop in capped) {
+      // Safe: capped comes from `ordered`, which _reorderStops only ever
+      // populates with stops that have a non-null position.
       final segment = await VisitNavigationService.drivingRoute(
         origin: origin,
-        destination: stop.position,
+        destination: stop.position!,
       );
       if (points.isEmpty) {
         points.addAll(segment);
       } else {
         points.addAll(segment.skip(1));
       }
-      origin = stop.position;
+      origin = stop.position!;
     }
     if (mounted) {
       setState(() {
@@ -992,8 +1003,11 @@ class _HomeScreenState extends State<_HomeScreen> {
   }
 
   List<_RouteStop> get _filteredStopsForMap {
-    if (_statusFilter == 'all') return _optimizedStops;
-    return _optimizedStops.where((stop) {
+    // Map markers need a real position — stops with no GPS still live in
+    // _optimizedStops so they show in the list, but can't be plotted here.
+    final withPosition = _optimizedStops.where((s) => s.position != null);
+    if (_statusFilter == 'all') return withPosition.toList();
+    return withPosition.where((stop) {
       final status = stop.detail.status.toLowerCase();
       if (_statusFilter == 'done') return status == 'done';
       if (_statusFilter == 'pickup')
@@ -1016,8 +1030,10 @@ class _HomeScreenState extends State<_HomeScreen> {
     double minLng = double.infinity;
     double maxLng = -double.infinity;
     for (final stop in activeStops) {
-      final lat = stop.position.latitude;
-      final lng = stop.position.longitude;
+      // Safe: activeStops comes from _filteredStopsForMap, already
+      // filtered to stops with a non-null position.
+      final lat = stop.position!.latitude;
+      final lng = stop.position!.longitude;
       if (lat < minLat) minLat = lat;
       if (lat > maxLat) maxLat = lat;
       if (lng < minLng) minLng = lng;
@@ -1934,9 +1950,10 @@ class _HomeScreenState extends State<_HomeScreen> {
         : status == 'pickup'
         ? 'Proses'
         : 'Pending';
-    final distanceLabel = _driverPosition == null
+    final stopPosition = stop.position;
+    final distanceLabel = _driverPosition == null || stopPosition == null
         ? null
-        : '${(Geolocator.distanceBetween(_driverPosition!.latitude, _driverPosition!.longitude, stop.position.latitude, stop.position.longitude) / 1000).toStringAsFixed(1)} km';
+        : '${(Geolocator.distanceBetween(_driverPosition!.latitude, _driverPosition!.longitude, stopPosition.latitude, stopPosition.longitude) / 1000).toStringAsFixed(1)} km';
 
     return InkWell(
       onTap: () async {
@@ -2082,6 +2099,24 @@ class _HomeScreenState extends State<_HomeScreen> {
                               distanceLabel,
                               style: AppTextStyles.caption.copyWith(
                                 color: AppColors.grey,
+                              ),
+                            ),
+                          ],
+                        ),
+                      if (stopPosition == null)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.location_off_outlined,
+                              size: 14,
+                              color: AppColors.error,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              'GPS supplier belum diisi',
+                              style: AppTextStyles.caption.copyWith(
+                                color: AppColors.error,
                               ),
                             ),
                           ],
@@ -2392,7 +2427,10 @@ class _DriverRainPainter extends CustomPainter {
 class _RouteStop {
   final SuratJalan surat;
   final SuratJalanDetail detail;
-  final LatLng position;
+  // Null when the supplier has no (or an unparseable) GPS coordinate — the
+  // stop still needs to show up in "Surat Jalan Hari Ini" so the driver
+  // knows it exists, it just can't be routed or placed on the map.
+  final LatLng? position;
 
   const _RouteStop({
     required this.surat,
