@@ -145,8 +145,8 @@ class LocationTrackingService {
         intervalDuration: const Duration(minutes: 1),
         forceLocationManager: false,
         foregroundNotificationConfig: const ForegroundNotificationConfig(
-          notificationTitle: 'One Link - GPS Tracking',
-          notificationText: 'Melacak lokasi Anda...',
+          notificationTitle: 'One Link - Layanan Lokasi',
+          notificationText: 'Layanan lokasi aktif untuk mendukung operasional.',
           // ponytail: tanpa wake lock, CPU boleh deep sleep; foreground service tetap hidup.
           enableWakeLock: false,
           notificationIcon: AndroidResource(

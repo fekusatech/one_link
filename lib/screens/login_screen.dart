@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../constants/app_colors.dart';
@@ -12,6 +13,7 @@ import '../services/geu/geu_auth_service.dart';
 import '../services/geu/device_lock_request_service.dart';
 import '../services/auth_debug_service.dart';
 import '../services/geu/nfc_recovery_service.dart';
+import '../services/update_service.dart';
 
 // Google's official multi-color "G" mark (Sign-In branding guidelines) -
 // Icons.g_mobiledata is Material's generic "g" glyph, not recognizable as
@@ -24,6 +26,26 @@ const _googleLogoSvg = '''
   <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.958L3.964 7.29C4.672 5.163 6.656 3.58 9 3.58z"/>
 </svg>
 ''';
+
+// Palette matched to the GEU One Login web page's brand gradient
+// (geu-onelogin/app/page.tsx) so the mobile login screen reads as the same
+// product. Kept local to this screen rather than in AppColors since
+// AppColors.primaryGreen is used across the rest of the app and must not
+// shift.
+const _loginGradientColors = [
+  Color(0xFF6CB33F),
+  Color(0xFF2F9E57),
+  Color(0xFF00958D),
+  Color(0xFF1B87C9),
+];
+const _loginAccent = Color(0xFF2F9E57);
+const _loginSubtext = Color(0xFF6B7A70);
+const _loginFieldFill = Color(0xFFF4F7F5);
+const _loginFooterColors = [
+  Color(0xFFE8F5E9),
+  Color(0xFFDDEFE4),
+  Color(0xFFD2E8E9),
+];
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -44,6 +66,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   bool _isNfcSessionStarting = false;
   bool _reportedNfcScanError = false;
   bool _obscurePassword = true;
+  DeviceLockConflictException? _deviceLockConflict;
   StreamSubscription<Uri>? _ssoLinkSubscription;
   final Set<String> _handledSsoCodes = {};
   final Set<String> _attemptedNfcCardIds = {};
@@ -54,8 +77,11 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     unawaited(_listenForSsoCallback());
     unawaited(_startLoginNfcListener());
-    // Update check hanya dilakukan di dashboard setelah login berhasil
-    // Tidak perlu cek di sini karena belum ada token
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateService.instance.startMonitoring(context);
+    });
+    // Jalankan cek update setelah login screen memiliki context terpasang,
+    // supaya pengguna tetap mendapat update tanpa harus masuk terlebih dulu.
   }
 
   @override
@@ -183,6 +209,9 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   void _onCredentialChanged(String _) {
     _attemptedNfcCardIds.clear();
     _reportedNfcScanError = false;
+    if (_deviceLockConflict != null) {
+      setState(() => _deviceLockConflict = null);
+    }
     unawaited(_startLoginNfcListener());
   }
 
@@ -322,6 +351,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
 
     setState(() {
       _isLoading = true;
+      _deviceLockConflict = null;
     });
 
     try {
@@ -368,17 +398,9 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     } catch (e) {
       if (!mounted) return;
       if (e is DeviceLockConflictException) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(_friendlyLoginError(e)),
-            backgroundColor: AppColors.error,
-            action: SnackBarAction(
-              label: 'Ajukan Akses',
-              onPressed: () => _showRequestAccessSheet(e.conflictToken),
-            ),
-          ),
-        );
+        setState(() => _deviceLockConflict = e);
       } else {
+        setState(() => _deviceLockConflict = null);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(_friendlyLoginError(e)),
@@ -399,455 +421,658 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   /// device-lock access request tied to [conflictToken] (from
   /// [DeviceLockConflictException]).
   void _showRequestAccessSheet(String conflictToken) {
-    final reasonController = TextEditingController();
-    bool isSubmitting = false;
-    String? errorMessage;
-
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
-      builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (sheetContext, setSheetState) {
-            Future<void> submit() async {
-              setSheetState(() {
-                isSubmitting = true;
-                errorMessage = null;
-              });
-              try {
-                await DeviceLockRequestService.submit(
-                  conflictToken,
-                  reasonController.text.trim(),
-                );
-                // Sheet may already be gone if the user swiped it away while
-                // the request was in flight — it still fires, so fall back
-                // to the login screen's own context/mounted check to make
-                // sure the confirmation isn't silently dropped.
-                if (sheetContext.mounted) {
-                  Navigator.of(sheetContext).pop();
-                }
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      'Pengajuan terkirim, menunggu persetujuan admin.',
-                    ),
-                  ),
-                );
-              } catch (e) {
-                final message = e.toString().replaceFirst('Exception: ', '');
-                if (sheetContext.mounted) {
-                  // The sheet is still open: a SnackBar here can render
-                  // underneath a tall/full-height modal sheet, so show the
-                  // error inline in the sheet instead where it's guaranteed
-                  // visible.
-                  setSheetState(() => errorMessage = message);
-                } else if (mounted) {
-                  // Sheet already dismissed (e.g. swiped away mid-submit) —
-                  // no sheet left to show an inline error in, so fall back
-                  // to the login screen's own SnackBar.
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(message),
-                      backgroundColor: AppColors.error,
-                    ),
-                  );
-                }
-              } finally {
-                if (sheetContext.mounted) {
-                  setSheetState(() => isSubmitting = false);
-                }
-              }
-            }
-
-            return Padding(
-              padding: EdgeInsets.only(
-                left: 24,
-                right: 24,
-                top: 24,
-                bottom: 24 + MediaQuery.of(sheetContext).viewInsets.bottom,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Ajukan Akses Perangkat',
-                    style: AppTextStyles.h2.copyWith(
-                      color: AppColors.textPrimary,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Jelaskan alasan Anda ingin menggunakan perangkat ini. Admin akan meninjau pengajuan ini.',
-                    style: AppTextStyles.bodyMedium.copyWith(color: AppColors.grey),
-                  ),
-                  if (errorMessage != null) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      errorMessage!,
-                      style: AppTextStyles.bodyMedium.copyWith(
-                        color: AppColors.error,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 20),
-                  TextFormField(
-                    controller: reasonController,
-                    maxLines: 4,
-                    enabled: !isSubmitting,
-                    decoration: InputDecoration(
-                      labelText: 'Alasan',
-                      hintText: 'Masukkan alasan pengajuan akses',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: AppColors.borderColor),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppColors.primaryGreen,
-                          width: 2,
-                        ),
-                      ),
-                    ),
-                    onChanged: (_) => setSheetState(() {}),
-                  ),
-                  const SizedBox(height: 20),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 56,
-                    child: ElevatedButton(
-                      onPressed:
-                          (isSubmitting || reasonController.text.trim().isEmpty)
-                              ? null
-                              : submit,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primaryGreen,
-                        foregroundColor: AppColors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        elevation: 0,
-                      ),
-                      child: isSubmitting
-                          ? const SizedBox(
-                              height: 24,
-                              width: 24,
-                              child: CircularProgressIndicator(
-                                color: AppColors.white,
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : Text('Kirim Pengajuan', style: AppTextStyles.button),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    ).whenComplete(reasonController.dispose);
+      builder: (_) => _DeviceLockAccessRequestSheet(
+        conflictToken: conflictToken,
+        onSubmitted: () {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Pengajuan terkirim, menunggu persetujuan admin.'),
+            ),
+          );
+        },
+        onErrorAfterDismiss: (message) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(message), backgroundColor: AppColors.error),
+          );
+        },
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.white,
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 24.0),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight:
-                  MediaQuery.of(context).size.height -
-                  MediaQuery.of(context).padding.top -
-                  MediaQuery.of(context).padding.bottom,
-            ),
-            child: IntrinsicHeight(
-              child: Column(
-                children: [
-                  const SizedBox(height: 60),
-
-                  // Logo section
-                  Column(
-                    children: [
-                      Container(
-                        width: 100,
-                        height: 100,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+        systemNavigationBarColor: Color(0xFFD2E8E9),
+        systemNavigationBarIconBrightness: Brightness.dark,
+      ),
+      child: Scaffold(
+        backgroundColor: _loginFooterColors.last,
+        body: Column(
+          children: [
+            // Let the brand gradient continue behind the transparent status bar.
+            Container(
+              width: double.infinity,
+              clipBehavior: Clip.hardEdge,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: _loginGradientColors,
+                  stops: [0.0, 0.45, 0.78, 1.0],
+                ),
+              ),
+              child: SafeArea(
+                bottom: false,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Positioned(
+                      right: -50,
+                      top: -60,
+                      child: Container(
+                        width: 150,
+                        height: 150,
                         decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(16),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.1),
-                              blurRadius: 10,
-                              offset: const Offset(0, 5),
-                            ),
-                          ],
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(16),
-                          child: Image.asset(
-                            'assets/images/logo.png',
-                            fit: BoxFit.contain,
-                          ),
+                          shape: BoxShape.circle,
+                          color: AppColors.white.withValues(alpha: 0.06),
                         ),
                       ),
-                      const SizedBox(height: 16),
-                      Text(
-                        AppConfig.appName,
-                        style: AppTextStyles.h2.copyWith(
-                          color: AppColors.primaryGreen,
-                          fontWeight: FontWeight.bold,
+                    ),
+                    Positioned(
+                      left: -40,
+                      bottom: -70,
+                      child: Container(
+                        width: 130,
+                        height: 130,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: AppColors.white.withValues(alpha: 0.05),
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Silakan masuk dengan Email dan Password',
-                        style: AppTextStyles.bodyMedium.copyWith(
-                          color: AppColors.grey,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-
-                  const SizedBox(height: 48),
-
-                  // Form section
-                  Form(
-                    key: _formKey,
-                    child: Column(
-                      children: [
-                        // Email Field
-                        TextFormField(
-                          controller: _emailController,
-                          onChanged: _onCredentialChanged,
-                          keyboardType: TextInputType.emailAddress,
-                          decoration: InputDecoration(
-                            labelText: 'Email',
-                            hintText: 'Masukkan email Anda',
-                            prefixIcon: const Icon(
-                              Icons.email_outlined,
-                              color: AppColors.primaryGreen,
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 76,
+                            height: 76,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: AppColors.white,
+                              borderRadius: BorderRadius.circular(18),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.15),
+                                  blurRadius: 14,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
                             ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: const BorderSide(
-                                color: AppColors.borderColor,
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: const BorderSide(
-                                color: AppColors.primaryGreen,
-                                width: 2,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Image.asset(
+                                'assets/images/logo.png',
+                                fit: BoxFit.contain,
                               ),
                             ),
                           ),
-                          validator: (value) {
-                            if (value == null || value.isEmpty) {
-                              return 'Email tidak boleh kosong';
-                            }
-                            if (!value.contains('@')) {
-                              return 'Format email tidak valid';
-                            }
-                            return null;
-                          },
-                        ),
-                        const SizedBox(height: 20),
-
-                        // Password Field
-                        TextFormField(
-                          controller: _passwordController,
-                          onChanged: _onCredentialChanged,
-                          obscureText: _obscurePassword,
-                          decoration: InputDecoration(
-                            labelText: 'Password',
-                            hintText: 'Masukkan password Anda',
-                            prefixIcon: const Icon(
-                              Icons.lock_outline,
-                              color: AppColors.primaryGreen,
-                            ),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                _obscurePassword
-                                    ? Icons.visibility_outlined
-                                    : Icons.visibility_off_outlined,
-                                color: AppColors.grey,
-                              ),
-                              onPressed: () {
-                                setState(() {
-                                  _obscurePassword = !_obscurePassword;
-                                });
-                              },
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: const BorderSide(
-                                color: AppColors.borderColor,
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: const BorderSide(
-                                color: AppColors.primaryGreen,
-                                width: 2,
-                              ),
+                          const SizedBox(height: 14),
+                          Text(
+                            AppConfig.appName,
+                            textAlign: TextAlign.center,
+                            style: AppTextStyles.h2.copyWith(
+                              color: AppColors.white,
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
-                          validator: (value) {
-                            if (value == null || value.isEmpty) {
-                              return 'Password tidak boleh kosong';
-                            }
-                            return null;
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 12),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      _isNfcLoading
-                          ? 'Memvalidasi kartu NFC dan membuka device lock…'
-                          : '',
-                      style: AppTextStyles.caption.copyWith(
-                        color: _isNfcLoading
-                            ? AppColors.primaryGreen
-                            : AppColors.grey,
+                          const SizedBox(height: 6),
+                          Text(
+                            'Silakan masuk dengan Email dan Password',
+                            style: AppTextStyles.bodyMedium.copyWith(
+                              color: AppColors.white.withValues(alpha: 0.85),
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-
-                  const SizedBox(height: 32),
-
-                  // Login button
-                  SizedBox(
-                    width: double.infinity,
-                    height: 56,
-                    child: ElevatedButton(
-                      onPressed: _isLoading ? null : _handleLogin,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primaryGreen,
-                        foregroundColor: AppColors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        elevation: 0,
-                      ),
-                      child: _isLoading
-                          ? const SizedBox(
-                              height: 24,
-                              width: 24,
-                              child: CircularProgressIndicator(
-                                color: AppColors.white,
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : Text('Masuk', style: AppTextStyles.button),
-                    ),
-                  ),
-
-                  // const SizedBox(height: 16),
-
-                  // // Divider "Atau"
-                  // Row(
-                  //   children: [
-                  //     const Expanded(
-                  //       child: Divider(color: AppColors.lightGrey),
-                  //     ),
-                  //     Padding(
-                  //       padding: const EdgeInsets.symmetric(horizontal: 16),
-                  //       child: Text(
-                  //         'Atau masuk dengan',
-                  //         style: AppTextStyles.caption.copyWith(
-                  //           color: AppColors.grey,
-                  //         ),
-                  //       ),
-                  //     ),
-                  //     const Expanded(
-                  //       child: Divider(color: AppColors.lightGrey),
-                  //     ),
-                  //   ],
-                  // ),
-
-                  // const SizedBox(height: 16),
-
-                  // Tombol Google Login
-                  // SizedBox(
-                  //   width: double.infinity,
-                  //   height: 56,
-                  //   child: OutlinedButton(
-                  //     onPressed: (_isLoading || _isGoogleLoading)
-                  //         ? null
-                  //         : _startGoogleLogin,
-                  //     style: OutlinedButton.styleFrom(
-                  //       side: const BorderSide(color: AppColors.borderColor),
-                  //       shape: RoundedRectangleBorder(
-                  //         borderRadius: BorderRadius.circular(16),
-                  //       ),
-                  //     ),
-                  //     child: _isGoogleLoading
-                  //         ? const SizedBox(
-                  //             width: 24,
-                  //             height: 24,
-                  //             child: CircularProgressIndicator(
-                  //               strokeWidth: 2,
-                  //               color: AppColors.primaryGreen,
-                  //             ),
-                  //           )
-                  //         : Row(
-                  //             mainAxisAlignment: MainAxisAlignment.center,
-                  //             children: [
-                  //               SvgPicture.string(
-                  //                 _googleLogoSvg,
-                  //                 width: 22,
-                  //                 height: 22,
-                  //               ),
-                  //               const SizedBox(width: 12),
-                  //               Text(
-                  //                 'Masuk dengan Google',
-                  //                 style: AppTextStyles.button.copyWith(
-                  //                   color: AppColors.textPrimary,
-                  //                   fontWeight: FontWeight.w600,
-                  //                 ),
-                  //               ),
-                  //             ],
-                  //           ),
-                  //   ),
-                  // ),
-                  const Spacer(),
-
-                  // Footer text
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 24.0, top: 16.0),
-                    child: Text(
-                      AppConfig.formattedVersion,
-                      style: AppTextStyles.bodySmall.copyWith(
-                        color: AppColors.grey,
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
+
+            // Form surface carries a soft green-to-teal tint instead of a white panel.
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: _loginFooterColors,
+                  ),
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(24),
+                    topRight: Radius.circular(24),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.08),
+                      blurRadius: 12,
+                      offset: const Offset(0, -4),
+                    ),
+                  ],
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      return SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(24, 32, 24, 0),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: constraints.maxHeight - 32,
+                          ),
+                          child: IntrinsicHeight(
+                            child: Column(
+                              children: [
+                                // Form section
+                                Form(
+                                  key: _formKey,
+                                  child: Column(
+                                    children: [
+                                      // Email Field
+                                      TextFormField(
+                                        controller: _emailController,
+                                        onChanged: _onCredentialChanged,
+                                        keyboardType:
+                                            TextInputType.emailAddress,
+                                        decoration: InputDecoration(
+                                          labelText: 'Email',
+                                          hintText: 'Masukkan email Anda',
+                                          filled: true,
+                                          fillColor: _loginFieldFill,
+                                          prefixIcon: const Icon(
+                                            Icons.email_outlined,
+                                            color: _loginAccent,
+                                          ),
+                                          border: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          enabledBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          focusedBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: _loginAccent,
+                                              width: 2,
+                                            ),
+                                          ),
+                                        ),
+                                        validator: (value) {
+                                          if (value == null || value.isEmpty) {
+                                            return 'Email tidak boleh kosong';
+                                          }
+                                          if (!value.contains('@')) {
+                                            return 'Format email tidak valid';
+                                          }
+                                          return null;
+                                        },
+                                      ),
+                                      const SizedBox(height: 20),
+
+                                      // Password Field
+                                      TextFormField(
+                                        controller: _passwordController,
+                                        onChanged: _onCredentialChanged,
+                                        obscureText: _obscurePassword,
+                                        decoration: InputDecoration(
+                                          labelText: 'Password',
+                                          hintText: 'Masukkan password Anda',
+                                          filled: true,
+                                          fillColor: _loginFieldFill,
+                                          prefixIcon: const Icon(
+                                            Icons.lock_outline,
+                                            color: _loginAccent,
+                                          ),
+                                          suffixIcon: IconButton(
+                                            icon: Icon(
+                                              _obscurePassword
+                                                  ? Icons.visibility_outlined
+                                                  : Icons
+                                                        .visibility_off_outlined,
+                                              color: AppColors.grey,
+                                            ),
+                                            onPressed: () {
+                                              setState(() {
+                                                _obscurePassword =
+                                                    !_obscurePassword;
+                                              });
+                                            },
+                                          ),
+                                          border: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          enabledBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          focusedBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              14,
+                                            ),
+                                            borderSide: const BorderSide(
+                                              color: _loginAccent,
+                                              width: 2,
+                                            ),
+                                          ),
+                                        ),
+                                        validator: (value) {
+                                          if (value == null || value.isEmpty) {
+                                            return 'Password tidak boleh kosong';
+                                          }
+                                          return null;
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ),
+
+                                const SizedBox(height: 12),
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    _isNfcLoading
+                                        ? 'Memvalidasi kartu NFC dan membuka device lock…'
+                                        : '',
+                                    style: AppTextStyles.caption.copyWith(
+                                      color: _isNfcLoading
+                                          ? _loginAccent
+                                          : AppColors.grey,
+                                    ),
+                                  ),
+                                ),
+
+                                if (_deviceLockConflict != null) ...[
+                                  const SizedBox(height: 16),
+                                  Container(
+                                    width: double.infinity,
+                                    padding: const EdgeInsets.all(16),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.error.withValues(
+                                        alpha: 0.08,
+                                      ),
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: AppColors.error.withValues(
+                                          alpha: 0.3,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            const Icon(
+                                              Icons.lock_clock_outlined,
+                                              color: AppColors.error,
+                                              size: 20,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                _deviceLockConflict!.message,
+                                                style: AppTextStyles.bodyMedium
+                                                    .copyWith(
+                                                      color: AppColors.error,
+                                                    ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 12),
+                                        SizedBox(
+                                          width: double.infinity,
+                                          height: 46,
+                                          child: ElevatedButton.icon(
+                                            onPressed: () =>
+                                                _showRequestAccessSheet(
+                                                  _deviceLockConflict!
+                                                      .conflictToken,
+                                                ),
+                                            icon: const Icon(
+                                              Icons.how_to_reg_outlined,
+                                              size: 18,
+                                            ),
+                                            label: const Text(
+                                              'Ajukan Akses Perangkat Ini',
+                                            ),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: AppColors.error,
+                                              foregroundColor: AppColors.white,
+                                              elevation: 0,
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+
+                                const SizedBox(height: 32),
+
+                                // Login button
+                                SizedBox(
+                                  width: double.infinity,
+                                  height: 56,
+                                  child: ElevatedButton(
+                                    onPressed: _isLoading ? null : _handleLogin,
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: _loginAccent,
+                                      foregroundColor: AppColors.white,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(16),
+                                      ),
+                                      elevation: 0,
+                                    ),
+                                    child: _isLoading
+                                        ? const SizedBox(
+                                            height: 24,
+                                            width: 24,
+                                            child: CircularProgressIndicator(
+                                              color: AppColors.white,
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : Text(
+                                            'Masuk',
+                                            style: AppTextStyles.button,
+                                          ),
+                                  ),
+                                ),
+
+                                // const SizedBox(height: 16),
+
+                                // // Divider "Atau"
+                                // Row(
+                                //   children: [
+                                //     const Expanded(
+                                //       child: Divider(color: AppColors.lightGrey),
+                                //     ),
+                                //     Padding(
+                                //       padding: const EdgeInsets.symmetric(horizontal: 16),
+                                //       child: Text(
+                                //         'Atau masuk dengan',
+                                //         style: AppTextStyles.caption.copyWith(
+                                //           color: AppColors.grey,
+                                //         ),
+                                //       ),
+                                //     ),
+                                //     const Expanded(
+                                //       child: Divider(color: AppColors.lightGrey),
+                                //     ),
+                                //   ],
+                                // ),
+
+                                // const SizedBox(height: 16),
+
+                                // Tombol Google Login
+                                // SizedBox(
+                                //   width: double.infinity,
+                                //   height: 56,
+                                //   child: OutlinedButton(
+                                //     onPressed: (_isLoading || _isGoogleLoading)
+                                //         ? null
+                                //         : _startGoogleLogin,
+                                //     style: OutlinedButton.styleFrom(
+                                //       side: const BorderSide(color: AppColors.borderColor),
+                                //       shape: RoundedRectangleBorder(
+                                //         borderRadius: BorderRadius.circular(16),
+                                //       ),
+                                //     ),
+                                //     child: _isGoogleLoading
+                                //         ? const SizedBox(
+                                //             width: 24,
+                                //             height: 24,
+                                //             child: CircularProgressIndicator(
+                                //               strokeWidth: 2,
+                                //               color: AppColors.primaryGreen,
+                                //             ),
+                                //           )
+                                //         : Row(
+                                //             mainAxisAlignment: MainAxisAlignment.center,
+                                //             children: [
+                                //               SvgPicture.string(
+                                //                 _googleLogoSvg,
+                                //                 width: 22,
+                                //                 height: 22,
+                                //               ),
+                                //               const SizedBox(width: 12),
+                                //               Text(
+                                //                 'Masuk dengan Google',
+                                //                 style: AppTextStyles.button.copyWith(
+                                //                   color: AppColors.textPrimary,
+                                //                   fontWeight: FontWeight.w600,
+                                //                 ),
+                                //               ),
+                                //             ],
+                                //           ),
+                                //   ),
+                                // ),
+                                const Spacer(),
+
+                                // Footer text
+                                Padding(
+                                  padding: const EdgeInsets.only(
+                                    bottom: 24.0,
+                                    top: 16.0,
+                                  ),
+                                  child: Text(
+                                    AppConfig.formattedVersion,
+                                    style: AppTextStyles.bodySmall.copyWith(
+                                      color: _loginSubtext,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DeviceLockAccessRequestSheet extends StatefulWidget {
+  const _DeviceLockAccessRequestSheet({
+    required this.conflictToken,
+    required this.onSubmitted,
+    required this.onErrorAfterDismiss,
+  });
+
+  final String conflictToken;
+  final VoidCallback onSubmitted;
+  final ValueChanged<String> onErrorAfterDismiss;
+
+  @override
+  State<_DeviceLockAccessRequestSheet> createState() =>
+      _DeviceLockAccessRequestSheetState();
+}
+
+class _DeviceLockAccessRequestSheetState
+    extends State<_DeviceLockAccessRequestSheet> {
+  final _reasonController = TextEditingController();
+  bool _isSubmitting = false;
+  String? _errorMessage;
+
+  @override
+  void dispose() {
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSubmitting || _reasonController.text.trim().isEmpty) return;
+    setState(() {
+      _isSubmitting = true;
+      _errorMessage = null;
+    });
+
+    try {
+      await DeviceLockRequestService.submit(
+        widget.conflictToken,
+        _reasonController.text.trim(),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      widget.onSubmitted();
+    } catch (error) {
+      final message = error.toString().replaceFirst('Exception: ', '');
+      if (mounted) {
+        setState(() => _errorMessage = message);
+      } else {
+        widget.onErrorAfterDismiss(message);
+      }
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+
+    return AnimatedPadding(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOut,
+      padding: EdgeInsets.only(bottom: viewInsetsBottom),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Ajukan Akses Perangkat',
+                style: AppTextStyles.h2.copyWith(
+                  color: AppColors.textPrimary,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Jelaskan alasan Anda ingin menggunakan perangkat ini. Admin akan meninjau pengajuan ini.',
+                style: AppTextStyles.bodyMedium.copyWith(color: AppColors.grey),
+              ),
+              if (_errorMessage != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _errorMessage!,
+                  style: AppTextStyles.bodyMedium.copyWith(
+                    color: AppColors.error,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              TextFormField(
+                controller: _reasonController,
+                maxLines: 4,
+                enabled: !_isSubmitting,
+                decoration: InputDecoration(
+                  labelText: 'Alasan',
+                  hintText: 'Masukkan alasan pengajuan akses',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: AppColors.borderColor),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(
+                      color: AppColors.primaryGreen,
+                      width: 2,
+                    ),
+                  ),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                height: 56,
+                child: ElevatedButton(
+                  onPressed:
+                      _isSubmitting || _reasonController.text.trim().isEmpty
+                      ? null
+                      : _submit,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primaryGreen,
+                    foregroundColor: AppColors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    elevation: 0,
+                  ),
+                  child: _isSubmitting
+                      ? const SizedBox(
+                          height: 24,
+                          width: 24,
+                          child: CircularProgressIndicator(
+                            color: AppColors.white,
+                            strokeWidth: 2,
+                          ),
+                        )
+                      : Text('Kirim Pengajuan', style: AppTextStyles.button),
+                ),
+              ),
+            ],
           ),
         ),
       ),

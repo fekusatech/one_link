@@ -84,6 +84,7 @@ class UpdateService {
         final mobileConfig = await _dio.get(
           '${GeuApiClient.baseUrl}/api/mobile/config',
         );
+        if (!context.mounted) return;
         if (mobileConfig.statusCode == 200 && mobileConfig.data is Map) {
           final config = mobileConfig.data as Map;
           final minimum = config['min_version']?.toString() ?? '';
@@ -102,6 +103,7 @@ class UpdateService {
           }
         }
       } catch (_) {}
+      if (!context.mounted) return;
 
       // Call API with current version parameter
       bool hasServerUpdate = false;
@@ -110,6 +112,7 @@ class UpdateService {
           '${AppConfig.baseUrl}/check_version',
           queryParameters: {'version': currentVersion},
         );
+        if (!context.mounted) return;
 
         if (response.statusCode == 200 && response.data['success'] == true) {
           final data = response.data['data'];
@@ -160,6 +163,7 @@ class UpdateService {
           }
         }
       } catch (_) {}
+      if (!context.mounted) return;
 
       if (manual && !hasServerUpdate) {
         _showSnackBar(

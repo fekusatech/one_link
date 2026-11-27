@@ -1077,64 +1077,69 @@ class _SalesDashboardScreenState extends State<SalesDashboardScreen> {
             fontWeight: FontWeight.w800,
           ),
         ),
-        const SizedBox(height: 14),
-        for (final item in visible) ...[
-          Material(
-            color: AppColors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: const BorderSide(color: AppColors.borderColor),
-            ),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(10),
-              onTap: item.onTap,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 64),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(item.icon, size: 22, color: AppColors.primaryGreen),
-                      const SizedBox(width: 14),
-                      Expanded(
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 108,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            clipBehavior: Clip.none,
+            itemCount: visible.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final item = visible[index];
+              return Tooltip(
+                message: '${item.title}: ${item.subtitle}',
+                child: Semantics(
+                  button: true,
+                  label: '${item.title}. ${item.subtitle}',
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: item.onTap,
+                      borderRadius: BorderRadius.circular(14),
+                      child: SizedBox(
+                        width: 76,
                         child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              item.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTextStyles.bodyMedium.copyWith(
-                                color: AppColors.textPrimary,
-                                fontWeight: FontWeight.w700,
+                            Container(
+                              width: 64,
+                              height: 64,
+                              decoration: BoxDecoration(
+                                color: AppColors.white,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: item.color.withValues(alpha: .2),
+                                ),
+                              ),
+                              child: Icon(
+                                item.icon,
+                                size: 25,
+                                color: item.color,
                               ),
                             ),
+                            const SizedBox(height: 6),
                             Text(
-                              item.subtitle,
-                              maxLines: 1,
+                              item.title,
+                              maxLines: 2,
+                              textAlign: TextAlign.center,
                               overflow: TextOverflow.ellipsis,
                               style: AppTextStyles.caption.copyWith(
-                                color: AppColors.textSecondary,
+                                color: AppColors.textPrimary,
+                                fontWeight: FontWeight.w600,
+                                height: 1.15,
                               ),
                             ),
                           ],
                         ),
                       ),
-                      const Icon(
-                        Icons.chevron_right_rounded,
-                        color: AppColors.primaryGreen,
-                      ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
-          const SizedBox(height: 10),
-        ],
+        ),
       ],
     );
   }

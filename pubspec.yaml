@@ -2,7 +2,7 @@ name: one_link
 description: "One Link - PT Green Energi Utama"
 publish_to: "none"
 
-version: 2.2.17+2217
+version: 3.0.1+3001
 
 environment:
   sdk: ^3.10.0

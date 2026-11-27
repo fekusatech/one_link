@@ -44,8 +44,16 @@ Future<void> main() async {
       FileLoggerService.instance.write(
         '[APP_START] version=${AppConfig.appVersion} build=${AppConfig.buildNumber}',
       );
-      await Firebase.initializeApp();
-      PushNotificationService.registerBackgroundHandler();
+      try {
+        await Firebase.initializeApp();
+        PushNotificationService.registerBackgroundHandler();
+      } catch (e, stack) {
+        // Missing/misconfigured native Firebase config (e.g. no
+        // GoogleService-Info.plist on iOS) must never block the app from
+        // launching — push notifications just won't work on that platform
+        // until the config is fixed.
+        FileLoggerService.instance.write('Firebase init failed: $e\n$stack');
+      }
       runApp(const MyApp());
     },
     (error, stack) {
