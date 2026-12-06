@@ -11,6 +11,7 @@ import '../config/app_config.dart';
 import '../services/persistent_auth_service.dart';
 import '../services/geu/geu_auth_service.dart';
 import '../services/geu/device_lock_request_service.dart';
+import 'face_unlock_screen.dart';
 import '../services/auth_debug_service.dart';
 import '../services/geu/nfc_recovery_service.dart';
 import '../services/update_service.dart';
@@ -417,6 +418,19 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Opens the face-unlock camera flow; when the device lock moved to this
+  /// device, retries the login with the email/password still in the form.
+  Future<void> _unlockWithFace(String conflictToken) async {
+    final unlocked = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => FaceUnlockScreen(conflictToken: conflictToken),
+      ),
+    );
+    if (unlocked == true && mounted) {
+      await _handleLogin();
+    }
+  }
+
   /// Opens a bottom sheet collecting a reason and submitting the
   /// device-lock access request tied to [conflictToken] (from
   /// [DeviceLockConflictException]).
@@ -762,6 +776,36 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
                                           ],
                                         ),
                                         const SizedBox(height: 12),
+                                        SizedBox(
+                                          width: double.infinity,
+                                          height: 46,
+                                          child: ElevatedButton.icon(
+                                            onPressed: _isLoading
+                                                ? null
+                                                : () => _unlockWithFace(
+                                                    _deviceLockConflict!
+                                                        .conflictToken,
+                                                  ),
+                                            icon: const Icon(
+                                              Icons.face_retouching_natural,
+                                              size: 18,
+                                            ),
+                                            label: const Text(
+                                              'Verifikasi Wajah',
+                                            ),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor:
+                                                  AppColors.primaryGreen,
+                                              foregroundColor: AppColors.white,
+                                              elevation: 0,
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
                                         SizedBox(
                                           width: double.infinity,
                                           height: 46,
