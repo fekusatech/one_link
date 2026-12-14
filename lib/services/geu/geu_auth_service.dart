@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../persistent_auth_service.dart';
 import '../user_storage.dart';
 import 'geu_api_client.dart';
+import 'device_identity_service.dart';
 import 'push_notification_service.dart';
 
 /// One entry in the account switcher — every account ever successfully
@@ -68,6 +69,24 @@ class GeuUser {
   bool hasPermission(String slug) => permissions.contains(slug);
 }
 
+/// Thrown by [GeuAuthService.login] when the server refuses the login
+/// because another device already holds this account's device lock. Carries
+/// the conflict token the user can submit (via [DeviceLockRequestService])
+/// to request access on this device instead.
+///
+/// `toString()` returns exactly [message] — no "Exception: " prefix — so the
+/// existing `e.toString().contains(...)` string matching in `login_screen.dart`
+/// keeps working unchanged for this exception too.
+class DeviceLockConflictException implements Exception {
+  final String message;
+  final String conflictToken;
+
+  DeviceLockConflictException(this.message, this.conflictToken);
+
+  @override
+  String toString() => message;
+}
+
 /// Auth against the new Go REST API (doc.md). Session lives in httpOnly
 /// cookies managed by GeuApiClient; this only caches the profile locally
 /// so the UI knows who's logged in without a network round-trip.
@@ -84,6 +103,12 @@ class GeuAuthService {
   static const _secureKeyAccounts = 'geu_saved_accounts';
   static const _storage = FlutterSecureStorage();
 
+  /// Pulls the device-lock conflict token out of an error body's
+  /// `errors.conflict_token` field, if present — the only error shape the
+  /// backend ever puts an `errors` object on.
+  static String? conflictTokenFrom(Map<String, dynamic> body) =>
+      (body['errors'] as Map?)?['conflict_token'] as String?;
+
   static Future<GeuUser> login(
     String email,
     String password, {
@@ -94,15 +119,24 @@ class GeuAuthService {
     // cached profile to survive that transition.
     await GeuApiClient.clearSession();
     await _clearCachedProfile();
+    final deviceId = await DeviceIdentityService.getDeviceId();
     final dio = await GeuApiClient.instance;
     final res = await dio.post(
       '/api-auth/login',
       data: {'email': email, 'password': password},
+      options: Options(
+        headers: {'X-Client-Type': 'mobile', 'X-Device-ID': deviceId},
+      ),
     );
 
     final body = res.data as Map<String, dynamic>;
     if (body['status'] != 'success') {
-      throw Exception(body['message'] ?? 'Login gagal');
+      final message = body['message'] ?? 'Login gagal';
+      final conflictToken = conflictTokenFrom(body);
+      if (conflictToken != null && conflictToken.isNotEmpty) {
+        throw DeviceLockConflictException(message, conflictToken);
+      }
+      throw Exception(message);
     }
 
     final data = body['data'] as Map<String, dynamic>;
@@ -118,9 +152,15 @@ class GeuAuthService {
     await _saveProfile(user);
 
     // Extract auth_token JWT from Set-Cookie header if present
-    String jwtToken = '';
+    final responseTokens = data['tokens'];
+    String jwtToken = responseTokens is Map
+        ? (responseTokens['access'] is Map
+              ? (responseTokens['access']['token']?.toString() ?? '')
+              : '')
+        : '';
     final rawCookies = res.headers['set-cookie'] ?? [];
-    for (var header in rawCookies) {
+    for (final header in rawCookies) {
+      if (jwtToken.isNotEmpty) break;
       if (header.contains('auth_token=')) {
         final match = RegExp(r'auth_token=([^;]+)').firstMatch(header);
         if (match != null) {
@@ -203,8 +243,7 @@ class GeuAuthService {
     final accounts = await getSavedAccounts();
     final account = accounts.firstWhere(
       (a) => a.email.toLowerCase() == email.toLowerCase(),
-      orElse: () =>
-          throw Exception('Akun tidak ditemukan di perangkat ini.'),
+      orElse: () => throw Exception('Akun tidak ditemukan di perangkat ini.'),
     );
     return login(account.email, account.password);
   }
@@ -299,11 +338,14 @@ class GeuAuthService {
 
     await GeuApiClient.clearSession();
     await _clearCachedProfile();
+    final deviceId = await DeviceIdentityService.getDeviceId();
     final dio = await GeuApiClient.instance;
     final res = await dio.post(
       '/api-auth/sso/exchange',
       data: {'code': code},
-      options: Options(headers: {'X-Client-Type': 'mobile'}),
+      options: Options(
+        headers: {'X-Client-Type': 'mobile', 'X-Device-ID': deviceId},
+      ),
     );
 
     final body = res.data as Map<String, dynamic>;

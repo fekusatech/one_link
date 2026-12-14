@@ -4,6 +4,32 @@ import '../constants/app_text_styles.dart';
 import '../models/tms/tms_notification_model.dart';
 import '../services/tms/tms_notification_service.dart';
 
+String _plainNotificationMessage(String message) {
+  return message
+      .replaceAll(
+        RegExp(
+          r'<(script|style)\b[^>]*>[\s\S]*?</\1\s*>',
+          caseSensitive: false,
+        ),
+        '',
+      )
+      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+      .replaceAll(
+        RegExp(r'</(p|div|li|h[1-6])\s*>', caseSensitive: false),
+        '\n',
+      )
+      .replaceAll(RegExp(r'</?[a-z][^>]*>', caseSensitive: false), '')
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&amp;', '&')
+      .replaceAll(RegExp(r'[ \t]*\n[ \t]*'), '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
+}
+
 class NotificationScreen extends StatefulWidget {
   const NotificationScreen({super.key});
 
@@ -136,7 +162,9 @@ class _NotificationScreenState extends State<NotificationScreen> {
                               children: [
                                 Expanded(
                                   child: Text(
-                                    notification.message,
+                                    _plainNotificationMessage(
+                                      notification.message,
+                                    ),
                                     style: AppTextStyles.bodyLarge.copyWith(
                                       fontWeight: FontWeight.bold,
                                       color: AppColors.primaryGreen,
