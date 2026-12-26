@@ -9,6 +9,8 @@ import '../../models/geu/surat_jalan_models.dart';
 import '../../models/surat_jalan.dart';
 import '../user_storage.dart';
 import 'geu_api_client.dart';
+import 'pickup_service.dart';
+import 'settings_service.dart';
 
 /// One photo queued for upload — [bytes] must already be watermarked +
 /// WebP-encoded (PhotoWatermarkService.applyAndEncode).
@@ -223,7 +225,11 @@ class GeuSuratJalanService {
         if (d.photoCount == 0) return d;
         try {
           final photos = await getDetailPhotos(d.id);
-          return d.copyWithPhotoUrls(photos.map((p) => p.filePath).toList());
+          // bukti_lokasi = foto lokasi check-in, bukan bukti pickup (server tidak menghitungnya).
+          return d.copyWithPhotoUrls(photos
+              .where((p) => p.photoType != 'bukti_lokasi')
+              .map((p) => p.filePath)
+              .toList());
         } catch (_) {
           return d;
         }
@@ -343,6 +349,125 @@ class GeuSuratJalanService {
       _unwrap(res);
     } on DioException catch (e) {
       throw _errorFrom(e, 'Gagal memperbarui status');
+    }
+  }
+
+  static Future<bool> isRuteEnabled() async =>
+      (await SettingsService.getByKey('sj_rute_enabled')) == '1';
+
+  static Future<GeuRuteResponse> fetchRute() async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.get('$_base/rute');
+      return GeuRuteResponse.fromJson(Map<String, dynamic>.from(_unwrap(res) as Map));
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal memuat rute penjemputan');
+    }
+  }
+
+  static GeuWaEstimasi? _waFrom(dynamic data) {
+    final wa = data is Map ? data['wa'] : null;
+    return wa is Map ? GeuWaEstimasi.fromJson(Map<String, dynamic>.from(wa)) : null;
+  }
+
+  static Future<GeuWaEstimasi?> startRute(int gudangId, String gps) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.post('$_base/rute/start', data: {'gudang_id': gudangId, 'gps': gps});
+      return _waFrom(_unwrap(res));
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal memulai rute');
+    }
+  }
+
+  static Future<void> cancelStartRute(int gudangId) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.post(
+        '$_base/rute/cancel-start',
+        data: {'gudang_id': gudangId, 'gps': ''},
+      );
+      _unwrap(res);
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal membatalkan mulai rute');
+    }
+  }
+
+  /// API mengembalikan path mentah; di-resolve ke URL penuh di sini.
+  static Future<GeuWoPhotos> fetchWoPhotos(int detailId) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.get('$_base/detail/$detailId/wo-photos');
+      final raw = GeuWoPhotos.fromJson(Map<String, dynamic>.from(_unwrap(res) as Map));
+      await PickupService.warmMediaConfig();
+      return GeuWoPhotos(
+        checkinPhoto: _mediaOrNull(raw.checkinPhoto),
+        checkoutPhoto: _mediaOrNull(raw.checkoutPhoto),
+      );
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal memuat foto WO');
+    }
+  }
+
+  static String? _mediaOrNull(String? path) {
+    final url = PickupService.resolveMediaUrl(path);
+    return url.isEmpty ? null : url;
+  }
+
+  static Future<GeuCheckinResult> checkin(
+    int detailId, {
+    required String gps,
+    required bool fotoTidakJelas,
+  }) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.post(
+        '$_base/detail/$detailId/checkin',
+        data: {'gps': gps, 'foto_tidak_jelas': fotoTidakJelas},
+      );
+      return GeuCheckinResult.fromJson(Map<String, dynamic>.from(_unwrap(res) as Map));
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal check-in');
+    }
+  }
+
+  static Future<GeuWaEstimasi?> skipPoo(int detailId, String gps) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.post('$_base/detail/$detailId/skip', data: {'gps': gps});
+      return _waFrom(_unwrap(res));
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal melewati pickup');
+    }
+  }
+
+  static Future<GeuWaEstimasi?> fetchWaEstimasi(int detailId, {String? gps}) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.get(
+        '$_base/detail/$detailId/wa-estimasi',
+        queryParameters: (gps != null && gps.isNotEmpty) ? {'gps': gps} : null,
+      );
+      return _waFrom(_unwrap(res));
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal memuat estimasi WA');
+    }
+  }
+
+  static Future<void> submitPicOutlet(
+    int detailId, {
+    required String nama,
+    required String phone,
+  }) async {
+    try {
+      final dio = await GeuApiClient.instance;
+      final res = await dio.post(
+        '$_base/detail/$detailId/pic-outlet',
+        data: {'nama': nama, 'phone': phone},
+      );
+      _unwrap(res);
+    } on DioException catch (e) {
+      throw _errorFrom(e, 'Gagal menyimpan PIC outlet');
     }
   }
 }

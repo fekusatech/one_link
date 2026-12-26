@@ -226,6 +226,10 @@ class StatusSummary {
   }
 }
 
+// Old PHP API sends some numbers as strings, so parse leniently.
+int? _asInt(dynamic v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+bool _asBool(dynamic v) => v == true || '$v' == '1' || '$v' == 'true';
+
 class SuratJalanDetail {
   final String suratJalanDetailId;
   final String supplierName;
@@ -253,6 +257,18 @@ class SuratJalanDetail {
   /// from `foto` above — see GeuSuratJalanService.getById(). Empty for
   /// data that came from the old PHP API path.
   final List<String> photoUrls;
+  final String? pickupType;
+  final int? urutan;
+  final String? startedAt;
+  final String? skippedAt;
+  final String? checkinAt;
+  final int? checkinDistanceM;
+  final String? checkoutAt;
+  final String? masterPhone;
+  final String? picOutletNama;
+  final String? picOutletPhone;
+  final bool picOutletPending;
+  final int buktiLokasiCount;
 
   SuratJalanDetail({
     required this.suratJalanDetailId,
@@ -275,6 +291,18 @@ class SuratJalanDetail {
     this.ttdAt,
     this.totLiter = 1,
     this.photoUrls = const [],
+    this.pickupType,
+    this.urutan,
+    this.startedAt,
+    this.skippedAt,
+    this.checkinAt,
+    this.checkinDistanceM,
+    this.checkoutAt,
+    this.masterPhone,
+    this.picOutletNama,
+    this.picOutletPhone,
+    this.picOutletPending = false,
+    this.buktiLokasiCount = 0,
   });
 
   factory SuratJalanDetail.fromJson(Map<String, dynamic> json) {
@@ -302,8 +330,32 @@ class SuratJalanDetail {
       fotoAt: json['foto_at']?.toString(),
       ttd: json['ttd']?.toString(),
       ttdAt: json['ttd_at']?.toString(),
+      totLiter: double.tryParse('${json['tot_liter'] ?? ''}') ?? 1,
+      photoUrls: json['photo_urls'] is List
+          ? (json['photo_urls'] as List).map((e) => e.toString()).toList()
+          : const [],
+      pickupType: json['pickup_type']?.toString(),
+      urutan: _asInt(json['urutan']),
+      startedAt: json['started_at']?.toString(),
+      skippedAt: json['skipped_at']?.toString(),
+      checkinAt: json['checkin_at']?.toString(),
+      checkinDistanceM: _asInt(json['checkin_distance_m']),
+      checkoutAt: json['checkout_at']?.toString(),
+      masterPhone: json['master_phone']?.toString(),
+      picOutletNama: json['pic_outlet_nama']?.toString(),
+      picOutletPhone: json['pic_outlet_phone']?.toString(),
+      picOutletPending: _asBool(json['pic_outlet_pending']),
+      buktiLokasiCount: _asInt(json['bukti_lokasi_count']) ?? 0,
     );
   }
+
+  bool get isJemput => pickupType == 'pickup';
+  bool get isActivePoo => status != 'done' && status != 'cancel' && status != 'cancelled';
+  bool get isStarted => startedAt != null;
+  bool get isCheckedIn => checkinAt != null;
+  bool get needsCheckin => isJemput && isStarted && !isCheckedIn; // sama dengan aturan web
+  bool get canCheckin => needsCheckin && isActivePoo;
+  bool get canSkip => isJemput && isStarted && isActivePoo;
 
   // Helper methods untuk URL lengkap
   String? get fotoUrl {
@@ -354,6 +406,7 @@ class SuratJalanDetail {
       'surat_jalan_detail_id': suratJalanDetailId,
       'supplier_name': supplierName,
       'supplier_alamat': supplierAlamat,
+      'supplier_phone': supplierPhone,
       'work_order_kode': workOrderKode,
       'qty_order': qtyOrder,
       'qty_real': qtyReal,
@@ -370,6 +423,18 @@ class SuratJalanDetail {
       'ttd_at': ttdAt,
       'tot_liter': totLiter,
       'photo_urls': photoUrls,
+      'pickup_type': pickupType,
+      'urutan': urutan,
+      'started_at': startedAt,
+      'skipped_at': skippedAt,
+      'checkin_at': checkinAt,
+      'checkin_distance_m': checkinDistanceM,
+      'checkout_at': checkoutAt,
+      'master_phone': masterPhone,
+      'pic_outlet_nama': picOutletNama,
+      'pic_outlet_phone': picOutletPhone,
+      'pic_outlet_pending': picOutletPending,
+      'bukti_lokasi_count': buktiLokasiCount,
     };
   }
 }

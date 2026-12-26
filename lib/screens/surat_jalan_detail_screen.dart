@@ -3,6 +3,7 @@ import '../models/surat_jalan.dart';
 import '../models/geu/surat_jalan_models.dart';
 import '../services/geu/surat_jalan_service.dart';
 import '../services/user_storage.dart';
+import '../widgets/checkin_section.dart';
 import '../widgets/shared_bottom_navbar.dart';
 import '../utils/wa_format.dart';
 import 'navigation_screen.dart';
@@ -29,6 +30,7 @@ class SuratJalanDetailScreen extends StatefulWidget {
 class _SuratJalanDetailScreenState extends State<SuratJalanDetailScreen> {
   late SuratJalan _current = widget.suratJalan;
   bool _isWorkingMode = true;
+  bool _ruteEnabled = false;
 
   bool get _headerFinished =>
       _current.status == 'done' || _current.status == 'cancel';
@@ -37,6 +39,12 @@ class _SuratJalanDetailScreenState extends State<SuratJalanDetailScreen> {
   void initState() {
     super.initState();
     _checkWorkingMode();
+    _checkRute();
+  }
+
+  Future<void> _checkRute() async {
+    final enabled = await GeuSuratJalanService.isRuteEnabled();
+    if (mounted) setState(() => _ruteEnabled = enabled);
   }
 
   Future<void> _checkWorkingMode() async {
@@ -492,6 +500,16 @@ class _SuratJalanDetailScreenState extends State<SuratJalanDetailScreen> {
                   ],
                 ),
               ),
+            ],
+            if (_ruteEnabled && detail.isJemput) ...[
+              CheckinSection(
+                key: ValueKey(detail.suratJalanDetailId),
+                detail: detail,
+                suratJalanKode: _current.kode,
+                canAct: !_headerFinished,
+                onChanged: _refresh,
+              ),
+              const SizedBox(height: 12),
             ],
             const SizedBox(height: 12),
             Row(

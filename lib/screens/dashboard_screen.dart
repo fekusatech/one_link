@@ -25,6 +25,7 @@ import 'tms/driver_settlement_list_screen.dart';
 import 'tms/driver_movement_screen.dart';
 import 'tms/driver_score_screen.dart';
 import 'tms/driver_map_screen.dart';
+import 'tms/rute_penjemputan_screen.dart';
 import 'tms/vehicle_issue_report_screen.dart';
 import 'profile_screen.dart';
 import 'pickup_history_screen.dart';
@@ -43,6 +44,7 @@ import '../services/proximity_wa_service.dart';
 import '../services/dashboard_access_service.dart';
 import '../services/local_notify_service.dart';
 import '../services/impersonation_service.dart';
+import '../utils/stop_order.dart';
 import 'tracking_system_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -387,6 +389,7 @@ class _HomeScreenState extends State<_HomeScreen> {
   String _totalMinyak = '0L';
   int _completedTasks = 0;
   bool _canImpersonate = false;
+  bool _ruteEnabled = false;
   int? _weatherCode;
   double? _temperatureC;
   int? _relativeHumidity;
@@ -424,11 +427,17 @@ class _HomeScreenState extends State<_HomeScreen> {
     _loadDriverPosition();
     _startConnectivityMonitoring();
     _loadImpersonationAccess();
+    _loadRuteAccess();
   }
 
   Future<void> _loadImpersonationAccess() async {
     final allowed = await ImpersonationService.canImpersonate();
     if (mounted) setState(() => _canImpersonate = allowed);
+  }
+
+  Future<void> _loadRuteAccess() async {
+    final enabled = await GeuSuratJalanService.isRuteEnabled();
+    if (mounted) setState(() => _ruteEnabled = enabled);
   }
 
   void _startConnectivityMonitoring() {
@@ -911,55 +920,28 @@ class _HomeScreenState extends State<_HomeScreen> {
     _reorderStops();
   }
 
-  /// Greedy nearest-neighbor ordering from the driver's current position.
-  /// Stops that are 'done' or 'cancelled' are excluded from the
-  /// optimization/route-line entirely (per requirement) and just appended
-  /// at the end so they remain visible/filterable in the list. Stops with
-  /// no GPS can't be routed either (nothing to sort by) — also appended at
-  /// the end rather than dropped, see _RouteStop.position.
+  /// Stops with a warehouse-set urutan come first (see orderStops); the rest
+  /// go nearest-neighbor from the driver. Stops that are not active (done,
+  /// cancel, cancelled) are excluded from the optimization/route-line entirely
+  /// and just appended at the end so they remain visible/filterable in the
+  /// list. Stops with no GPS can't be routed either (nothing to sort by) —
+  /// also appended at the end rather than dropped, see _RouteStop.position.
   void _reorderStops() {
-    final routable = _allStops.where((s) {
-      final status = s.detail.status.toLowerCase();
-      return status != 'done' && status != 'cancelled' && s.position != null;
-    }).toList();
-    final noPosition = _allStops.where((s) {
-      final status = s.detail.status.toLowerCase();
-      return status != 'done' && status != 'cancelled' && s.position == null;
-    }).toList();
-    final locked = _allStops.where((s) {
-      final status = s.detail.status.toLowerCase();
-      return status == 'done' || status == 'cancelled';
-    }).toList();
+    final routable = _allStops
+        .where((s) => s.detail.isActivePoo && s.position != null)
+        .toList();
+    final noPosition = _allStops
+        .where((s) => s.detail.isActivePoo && s.position == null)
+        .toList();
+    final locked = _allStops.where((s) => !s.detail.isActivePoo).toList();
 
-    final driver = _driverPosition;
-    List<_RouteStop> ordered;
-    if (driver == null || routable.isEmpty) {
-      ordered = routable;
-    } else {
-      final remaining = List<_RouteStop>.from(routable);
-      ordered = [];
-      var current = driver;
-      while (remaining.isNotEmpty) {
-        remaining.sort((a, b) {
-          final distA = Geolocator.distanceBetween(
-            current.latitude,
-            current.longitude,
-            a.position!.latitude,
-            a.position!.longitude,
-          );
-          final distB = Geolocator.distanceBetween(
-            current.latitude,
-            current.longitude,
-            b.position!.latitude,
-            b.position!.longitude,
-          );
-          return distA.compareTo(distB);
-        });
-        final nearest = remaining.removeAt(0);
-        ordered.add(nearest);
-        current = nearest.position!;
-      }
-    }
+    final ordered = orderStops<_RouteStop>(
+      routable,
+      start: _driverPosition,
+      position: (s) => s.position!,
+      urutan: (s) => s.detail.urutan,
+      group: (s) => s.surat.gudangName,
+    );
 
     setState(() => _optimizedStops = [...ordered, ...noPosition, ...locked]);
     _loadRoutePolyline(ordered);
@@ -1576,6 +1558,23 @@ class _HomeScreenState extends State<_HomeScreen> {
             physics: const BouncingScrollPhysics(),
             clipBehavior: Clip.none,
             children: [
+              if (_ruteEnabled) ...[
+                _buildQuickActionButton(
+                  icon: Icons.route_rounded,
+                  color: AppColors.primaryGreen,
+                  label: 'Rute\nPenjemputan',
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const RutePenjemputanScreen(),
+                      ),
+                    );
+                    if (mounted) await _loadSuratJalanData();
+                  },
+                ),
+                const SizedBox(width: 8),
+              ],
               _buildQuickActionButton(
                 icon: Icons.receipt_long,
                 color: AppColors.primaryGreen,
@@ -1860,15 +1859,13 @@ class _HomeScreenState extends State<_HomeScreen> {
     );
   }
 
-  /// 1-based position of [stop] within the nearest-neighbor route order, or
-  /// null if it's a done/cancelled stop (excluded from optimization).
+  /// Warehouse-set urutan of [stop], else its 1-based position in the route, or
+  /// null if it's an inactive stop (done/cancel, excluded from optimization).
   int? _routeOrderNumber(_RouteStop stop) {
-    final status = stop.detail.status.toLowerCase();
-    if (status == 'done' || status == 'cancelled') return null;
-    final routable = _optimizedStops.where((s) {
-      final st = s.detail.status.toLowerCase();
-      return st != 'done' && st != 'cancelled';
-    }).toList();
+    if (!stop.detail.isActivePoo) return null;
+    // Pakai nomor kepala gudang agar sama dengan layar Rute Penjemputan.
+    if (stop.detail.urutan != null) return stop.detail.urutan;
+    final routable = _optimizedStops.where((s) => s.detail.isActivePoo).toList();
     final index = routable.indexOf(stop);
     return index == -1 ? null : index + 1;
   }

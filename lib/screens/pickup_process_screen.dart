@@ -5,10 +5,12 @@ import 'package:signature/signature.dart';
 import 'package:geolocator/geolocator.dart';
 import '../constants/app_colors.dart';
 import '../constants/app_text_styles.dart';
+import '../models/geu/surat_jalan_models.dart';
 import '../models/surat_jalan.dart';
 import '../services/geu/surat_jalan_service.dart';
 import '../services/geu/photo_watermark_service.dart';
 import '../services/user_storage.dart';
+import '../widgets/wa_estimasi_dialog.dart';
 
 /// Mirrors application/views/surat-jalan/detail_form.php + new_take.php
 /// (web ERP): a "KELENGKAPAN DATA" checklist (foto/GPS/TTD), multi-photo
@@ -81,6 +83,11 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
   Uint8List? _freshSignatureBytes;
   bool _redrawingSignature = false;
 
+  // Check-in — snapshot dari layar sebelumnya bisa basi, jadi status check-in
+  // diambil ulang dari server. Hanya dipakai untuk urusan check-in.
+  bool _routeEnabled = false;
+  SuratJalanDetail? _freshDetail;
+
   // Qty Real — same underlying kemasan-unit value regardless of which mode
   // the driver is looking at; the other field is always a derived preview
   // (matches web's detail_form.php: qty_real ↔ liter conversion is
@@ -109,12 +116,15 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
   double get _qtyRealKemasan => double.tryParse(_kemasanController.text.replaceAll(',', '.')) ?? 0;
   bool get _hasAnyPhoto => _existingPhotoUrls.isNotEmpty || _photos.isNotEmpty;
   bool get _hasGps => _gpsLat != null && _gpsLng != null;
-  bool get _canSubmit => _hasAnyPhoto && _hasGps && _ttdSaved && _qtyRealKemasan > 0;
+  SuratJalanDetail? get _checkinDetail => _freshDetail ?? _currentDetail;
+  bool get _needCheckin => _routeEnabled && (_checkinDetail?.needsCheckin ?? false);
+  bool get _canSubmit => _hasAnyPhoto && _hasGps && _ttdSaved && _qtyRealKemasan > 0 && !_needCheckin;
 
   @override
   void initState() {
     super.initState();
     _checkWorkingMode();
+    _loadRouteState();
     _signatureController.addListener(() {
       if (mounted && _signatureController.isNotEmpty != _hasDrawnSignature) {
         setState(() {
@@ -131,6 +141,22 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
   Future<void> _checkWorkingMode() async {
     final active = await UserStorage.isWorkingModeActive();
     if (mounted) setState(() => _isWorkingMode = active);
+  }
+
+  Future<void> _loadRouteState() async {
+    try {
+      final enabled = await GeuSuratJalanService.isRuteEnabled();
+      if (!mounted) return;
+      setState(() => _routeEnabled = enabled);
+      final sjId = int.tryParse(widget.suratJalan?.suratJalanId ?? '');
+      if (!enabled || sjId == null) return;
+      final full = await GeuSuratJalanService.getById(sjId);
+      if (!mounted) return;
+      final match = full.suratJalanDetail.where((d) => d.suratJalanDetailId == detailId);
+      if (match.isNotEmpty) setState(() => _freshDetail = match.first);
+    } catch (_) {
+      // Gagal ambil ulang: fallback ke snapshot dari layar sebelumnya.
+    }
   }
 
   // Resuming a partially-completed item (driver left mid-way and came back)
@@ -379,9 +405,20 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
     try {
       final id = await _requireDetailId();
       await GeuSuratJalanService.updateStatus(id, status: 'done', qtyReal: _qtyRealKemasan);
+      final checkin = _checkinDetail;
+      GeuWaEstimasi? wa;
+      var waChecked = false;
+      if (_routeEnabled && checkin != null && checkin.isJemput && checkin.isStarted) {
+        // Pickup sudah tersimpan di titik ini, jadi gagal ambil WA tidak boleh
+        // membuat pickup tampak gagal; cukup lanjut tanpa dialog WA.
+        try {
+          wa = await GeuSuratJalanService.fetchWaEstimasi(id, gps: _hasGps ? '$_gpsLat,$_gpsLng' : null);
+          waChecked = true;
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() => _isBusy = false);
-        _showSuccessDialog();
+        _showSuccessDialog(wa: wa, waChecked: waChecked);
       }
     } catch (e) {
       print('❌ Pickup: Gagal menyelesaikan pickup $suratJalanKode (detail id: $detailId): $e');
@@ -504,11 +541,11 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
     );
   }
 
-  void _showSuccessDialog() {
+  void _showSuccessDialog({GeuWaEstimasi? wa, bool waChecked = false}) {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -525,12 +562,24 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
               textAlign: TextAlign.center,
               style: AppTextStyles.bodyMedium,
             ),
+            if (waChecked && wa == null) ...[
+              const SizedBox(height: 8),
+              Text(
+                'POO terakhir. Tidak ada WA, kembali ke gudang.',
+                textAlign: TextAlign.center,
+                style: AppTextStyles.bodySmall,
+              ),
+            ],
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
+            onPressed: () async {
+              Navigator.of(dialogContext).pop();
+              if (wa != null && mounted) {
+                await showWaEstimasiDialog(context, wa, dari: 'Setelah check-out $supplierName');
+              }
+              if (!mounted) return;
               Navigator.of(context).pop();
               Navigator.of(context).pop();
             },
@@ -654,6 +703,7 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
 
   // "KELENGKAPAN DATA" — mirrors detail_form.php's checklist pills exactly.
   Widget _buildChecklist() {
+    final checkin = _checkinDetail;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(color: AppColors.white, borderRadius: BorderRadius.circular(12)),
@@ -662,6 +712,10 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
         children: [
           Text('KELENGKAPAN DATA', style: AppTextStyles.caption.copyWith(color: AppColors.grey, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
           const SizedBox(height: 10),
+          if (_routeEnabled && checkin != null && checkin.isJemput && checkin.isStarted) ...[
+            _checklistItem('Check-in', checkin.isCheckedIn),
+            const SizedBox(height: 6),
+          ],
           _checklistItem('Foto Pengambilan (${_existingPhotoUrls.length + _photos.length})', _hasAnyPhoto),
           const SizedBox(height: 6),
           _checklistItem('GPS Lokasi', _hasGps),
@@ -1159,7 +1213,9 @@ class _PickupProcessScreenState extends State<PickupProcessScreen> {
         if (!ready) ...[
           const SizedBox(height: 8),
           Text(
-            'Lengkapi foto, GPS & tanda tangan terlebih dahulu',
+            _needCheckin
+                ? 'Check-in dulu di detail surat jalan sebelum menyelesaikan pickup'
+                : 'Lengkapi foto, GPS & tanda tangan terlebih dahulu',
             style: AppTextStyles.caption.copyWith(color: AppColors.error, fontWeight: FontWeight.w600),
           ),
         ],
